@@ -20,7 +20,7 @@ func TestSelectReportsAFailedRead(t *testing.T) {
 			yield(faden.Event{}, broken)
 		}
 	}
-	if _, err := selectFrom(events, "", 0); !errors.Is(err, broken) {
+	if _, err := SelectSeq(events, "", 0); !errors.Is(err, broken) {
 		t.Fatalf("err = %v, want the read error", err)
 	}
 }
@@ -35,7 +35,7 @@ func TestSelectFailsWhenTheEventsChangeBetweenReads(t *testing.T) {
 		}
 		n++
 	}
-	if _, err := selectFrom(events, "", 0); err == nil {
+	if _, err := SelectSeq(events, "", 0); err == nil {
 		t.Fatal("a second read with another event was accepted")
 	}
 }

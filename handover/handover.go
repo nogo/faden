@@ -29,7 +29,7 @@ type Item struct {
 // Select keeps the first user message, then the newest items that fit.
 // The request consumes budget but is sent separately and is never shortened.
 func Select(events []faden.Event, request string, budget int) []Item {
-	items, _ := selectFrom(func(yield func(faden.Event, error) bool) {
+	items, _ := SelectSeq(func(yield func(faden.Event, error) bool) {
 		for _, e := range events {
 			if !yield(e, nil) {
 				return
@@ -39,11 +39,13 @@ func Select(events []faden.Event, request string, budget int) []Item {
 	return items
 }
 
-// selectFrom is Select over a sequence it ranges over twice: once to
-// measure each event's text, once to render the chosen ones. It holds one
-// number per event and the chosen texts, never the events, because a tool
-// output can be megabytes and a thread holds many.
-func selectFrom(events iter.Seq2[faden.Event, error], request string, budget int) ([]Item, error) {
+// SelectSeq is Select over a sequence, for a reader that holds one event at
+// a time. It ranges over events twice, once to measure each event's text
+// and once to render the chosen ones, so both passes must yield the same
+// events; it fails if they differ, or with the sequence's first error. It
+// holds one number per event and the chosen texts, never the events,
+// because a tool output can be megabytes and a thread holds many.
+func SelectSeq(events iter.Seq2[faden.Event, error], request string, budget int) ([]Item, error) {
 	if budget <= 0 {
 		budget = DefaultBudget
 	}
@@ -165,7 +167,7 @@ func clip(s string, n int) string {
 // It fails when the catch-up cannot be read.
 func Prompt(ctx context.Context, t faden.Turn, a *faden.Attempt) (string, error) {
 	events, budget := a.CatchUp(ctx)
-	items, err := selectFrom(events, t.Input, budget)
+	items, err := SelectSeq(events, t.Input, budget)
 	if err != nil {
 		return "", fmt.Errorf("handover: catch-up: %w", err)
 	}

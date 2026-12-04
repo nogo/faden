@@ -327,13 +327,13 @@ Rejected: a capped writer inside `bash` only, which left stderr unbounded; stder
 
 ## Decided 2026-11-05 — events as a stream
 
-**`Store.Events` and `Attempt.Events` return `iter.Seq2[Event, error]`.** A store yields events one by one and holds no lock or connection between them, so a loop may call the store. jsonl copies the session's offsets under its lock and reads the file without it; sqlite reads pages of 64; memstore yields copies. An unknown session or a failed read is yielded as the error. `faden.CollectEvents` gathers the sequence for a reader that needs the whole range, as llama's transcript rebuild does. This breaks every `Store` implementer and every caller once.
+**`Store.Events` and `Attempt.Events` return `iter.Seq2[Event, error]`.** A store yields events one by one and holds no lock or connection between them, so a loop may call the store. jsonl copies the session's offsets under its lock and reads the file without it; sqlite reads pages of 64; memstore yields copies. An unknown session or a failed read is yielded as the error. `faden.CollectEvents` gathers the sequence for a reader that needs the whole range~~, as llama's transcript rebuild does~~ *(changed 2026-12-04: llama reads one event at a time, see "Decided 2026-12-04 — llama replays in one pass")*. This breaks every `Store` implementer and every caller once.
 
 **The runner reads a session in one pass per turn and keeps little of it:** the last sequence number of each other turn, this turn's handover marker and user-message flag, ~~and this turn's events only for a continuation prompt~~ and the sequence number of this turn's first event *(changed 2026-11-25: the catch-up keeps no events, see "Decided 2026-11-25 — memory over months")*. Only a handover reads again, from its boundary on. Without a handover the runner looks up the backend of one turn, not of every turn.
 
 Measured with an idle backend on a jsonl session of 2,000 events of 8 KB (peak RSS, `VmHWM`, two runs each): 31–35 MB before, 16–17.5 MB after. `storetest` checks order across pages, a store call inside the loop (sqlite runs with one connection), and an early stop.
 
-Rejected: one `NextEvent` call per event, which needs no interface change but makes sqlite run two queries per event at every turn start. Not changed: llama still collects the whole session, because it sends its transcript to the model; a handover still holds the events it has not seen.
+Rejected: one `NextEvent` call per event, which needs no interface change but makes sqlite run two queries per event at every turn start. ~~Not changed: llama still collects the whole session, because it sends its transcript to the model; a handover still holds the events it has not seen.~~ *Changed 2026-12-04: llama replays in one pass and selects a handover from the store, see "Decided 2026-12-04 — llama replays in one pass".*
 
 ## Decided 2026-11-05 — one owner per session (#20)
 
@@ -450,3 +450,11 @@ A host may store every `SaveCursor` call, so a backend saves only a cursor that 
 - **codex:** once, when `thread/start` answers. A resumed thread saves nothing.
 - **acp:** once, when `session/new` answers. A resumed session saves nothing.
 - Stores do not deduplicate. A host-side store may add its own guard.
+
+## Decided 2026-12-04 — llama replays in one pass (#40)
+
+**llama builds its chat messages while it reads the session, one event at a time.** At a handover to llama it reads the unseen range again from the boundary and selects from it with `handover.SelectSeq`, the sequence form of `handover.Select`. The request for the selection is the turn's user message, which the runner stores right after the handover. A short first read finds the first handover, because the events before it belong to that handover's `From`; a session without a handover is read twice. The messages sent to the model are unchanged: the llama and handover tests pass without a changed assertion.
+
+- **`handover.SelectSeq(events, request, budget)` is exported.** It ranges over events twice, so both passes must yield the same events. `handover.Prompt` and llama use it; `Select` stays for a caller that holds a slice.
+- Measured peak RSS (`VmHWM`) of one llama turn on a jsonl session, two runs each. After a handover from a thread of 200 tool results of 100 KB: 38.3 MB before, 19.6–21.6 MB after. On a llama session of 2,000 events of 8 KB: 104–115 MB before, 100–102 MB after; the messages themselves remain, because the model gets the whole transcript on every call. `TestRunHoldsTheSelectionNotTheThreadAfterAHandover` guards what Run holds while the model answers.
+- Not changed: the transcript is not bounded. A context budget for llama (#40, part 2) changes what the model sees and needs its own decision.

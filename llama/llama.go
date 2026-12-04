@@ -144,85 +144,138 @@ func (tr *transcript) startMessage() {
 	tr.answered = map[string]bool{}
 }
 
-func rebuild(events []faden.Event) (*transcript, error) {
-	tr := &transcript{called: map[string]bool{}, answered: map[string]bool{}}
-	for _, e := range events {
-		switch e.Kind {
-		case faden.UserMessage:
-			tr.messages = append(tr.messages, message{Role: "user", Content: e.Text})
-		case faden.AssistantMessage:
-			m := message{Role: "assistant", Content: e.Text}
-			if len(e.Native) > 0 {
-				if err := json.Unmarshal(e.Native, &m); err != nil {
-					return nil, fmt.Errorf("llama: event %d: %w", e.Seq, err)
+func newTranscript() *transcript {
+	return &transcript{called: map[string]bool{}, answered: map[string]bool{}}
+}
+
+// add appends what one stored event adds to the chat messages.
+func (tr *transcript) add(e faden.Event) error {
+	switch e.Kind {
+	case faden.UserMessage:
+		tr.messages = append(tr.messages, message{Role: "user", Content: e.Text})
+	case faden.AssistantMessage:
+		m := message{Role: "assistant", Content: e.Text}
+		if len(e.Native) > 0 {
+			if err := json.Unmarshal(e.Native, &m); err != nil {
+				return fmt.Errorf("llama: event %d: %w", e.Seq, err)
+			}
+		}
+		tr.startMessage()
+		tr.messages = append(tr.messages, m)
+	case faden.ToolCall:
+		tr.called[callID(e)] = true
+	case faden.ToolResult:
+		id := callID(e)
+		tr.answered[id] = true
+		tr.messages = append(tr.messages, message{Role: "tool", ToolCallID: id, Content: e.Output})
+	}
+	return nil
+}
+
+// replay rebuilds the transcript from the session's events, holding one
+// event at a time. It replays native llama messages while this backend holds
+// the session, and a handover selection where the session comes to it. name
+// is this backend's key in the runner.
+func replay(ctx context.Context, a *faden.Attempt, name string) (*transcript, error) {
+	// Before its first handover, the session belongs to that handover's From.
+	// Finding it first costs a read, but keeps a thread another backend
+	// started out of memory.
+	active, err := ownsStart(ctx, a, name)
+	if err != nil {
+		return nil, err
+	}
+	tr := newTranscript()
+	var waiting *faden.Event // a handover to this backend whose request has not come yet
+	for e, err := range a.Events(ctx, 0) {
+		if err != nil {
+			return nil, fmt.Errorf("llama: read session: %w", err)
+		}
+		if waiting != nil {
+			// The runner stores a turn's user message right after its
+			// handover; the selection needs it as the request.
+			request := ""
+			if e.Kind == faden.UserMessage && e.RequestID == waiting.RequestID {
+				request = e.Text
+			}
+			if err := tr.addSelection(ctx, a, *waiting, request); err != nil {
+				return nil, err
+			}
+			waiting = nil
+		}
+		if e.Kind != faden.Handover {
+			if active {
+				if err := tr.add(e); err != nil {
+					return nil, err
 				}
 			}
-			tr.startMessage()
-			tr.messages = append(tr.messages, m)
-		case faden.ToolCall:
-			tr.called[callID(e)] = true
-		case faden.ToolResult:
-			id := callID(e)
-			tr.answered[id] = true
-			tr.messages = append(tr.messages, message{Role: "tool", ToolCallID: id, Content: e.Output})
+			continue
+		}
+		boundary, err := faden.HandoverOf(e)
+		if err != nil {
+			return nil, fmt.Errorf("llama: %w", err)
+		}
+		if active = boundary.To == name; active {
+			waiting = &e
+		}
+	}
+	if waiting != nil {
+		if err := tr.addSelection(ctx, a, *waiting, ""); err != nil {
+			return nil, err
 		}
 	}
 	return tr, nil
 }
 
-// rebuildFor replays native llama messages and portable context at each
-// handover. name is this backend's key in the runner.
-func rebuildFor(name string, events []faden.Event) (*transcript, error) {
-	var native []faden.Event
-	// Before its first handover, the session belongs to that handover's From.
-	active := true
-	for _, e := range events {
+// ownsStart reports whether the session's events before its first handover
+// are this backend's: true when the session has no handover.
+func ownsStart(ctx context.Context, a *faden.Attempt, name string) (bool, error) {
+	for e, err := range a.Events(ctx, 0) {
+		if err != nil {
+			return false, fmt.Errorf("llama: read session: %w", err)
+		}
 		if e.Kind == faden.Handover {
 			boundary, err := faden.HandoverOf(e)
 			if err != nil {
-				return nil, fmt.Errorf("llama: %w", err)
+				return false, fmt.Errorf("llama: %w", err)
 			}
-			active = boundary.From == name
-			break
+			return boundary.From == name, nil
 		}
 	}
-	for i, e := range events {
-		if e.Kind == faden.Handover {
-			boundary, err := faden.HandoverOf(e)
+	return true, nil
+}
+
+// addSelection adds the selection a handover event h hands to this backend:
+// the events after its boundary and before h, chosen within its budget.
+func (tr *transcript) addSelection(ctx context.Context, a *faden.Attempt, h faden.Event, request string) error {
+	boundary, err := faden.HandoverOf(h)
+	if err != nil {
+		return fmt.Errorf("llama: %w", err)
+	}
+	unseen := func(yield func(faden.Event, error) bool) {
+		for e, err := range a.Events(ctx, boundary.After) {
 			if err != nil {
-				return nil, fmt.Errorf("llama: %w", err)
+				yield(e, err)
+				return
 			}
-			active = boundary.To == name
-			if !active {
-				continue
+			if e.Seq >= h.Seq || !yield(e, nil) {
+				return
 			}
-			var unseen []faden.Event
-			for _, prior := range events[:i] {
-				if prior.Seq > boundary.After {
-					unseen = append(unseen, prior)
-				}
-			}
-			request := ""
-			for _, next := range events[i+1:] {
-				if next.RequestID == e.RequestID && next.Kind == faden.UserMessage {
-					request = next.Text
-					break
-				}
-			}
-			for _, item := range handover.Select(unseen, request, boundary.Budget) {
-				kind := faden.UserMessage
-				if item.Role == "assistant" {
-					kind = faden.AssistantMessage
-				}
-				native = append(native, faden.Event{Kind: kind, Text: item.Text})
-			}
-			continue
-		}
-		if active {
-			native = append(native, e)
 		}
 	}
-	return rebuild(native)
+	items, err := handover.SelectSeq(unseen, request, boundary.Budget)
+	if err != nil {
+		return fmt.Errorf("llama: handover %d: %w", h.Seq, err)
+	}
+	for _, item := range items {
+		kind := faden.UserMessage
+		if item.Role == "assistant" {
+			kind = faden.AssistantMessage
+		}
+		if err := tr.add(faden.Event{Kind: kind, Text: item.Text}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func callID(e faden.Event) string {
@@ -265,11 +318,7 @@ func (tr *transcript) needsModel() bool {
 // Run implements faden.Backend. It saves no cursor: the events are the
 // transcript.
 func (b *Backend) Run(ctx context.Context, t faden.Turn, a *faden.Attempt) error {
-	events, err := faden.CollectEvents(a.Events(ctx, 0))
-	if err != nil {
-		return fmt.Errorf("llama: read session %s: %w", t.Session, err)
-	}
-	tr, err := rebuildFor(t.Backend, events)
+	tr, err := replay(ctx, a, t.Backend)
 	if err != nil {
 		return err
 	}
