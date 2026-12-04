@@ -520,12 +520,17 @@ func (r *Runner) work(session string) {
 // idle when none is left.
 func (r *Runner) serve(session string) (idle bool, err error) {
 	for {
-		r.mu.Lock()
 		t, ok, err := r.next(session)
-		stop := !ok || err != nil || r.ctx.Err() != nil || (r.draining && t.Status != Running)
+		if !ok || err != nil {
+			return !ok && err == nil, err
+		}
+		// run decides again under mu whether t may start; this check ends
+		// the loop once nothing more will.
+		r.mu.Lock()
+		stop := r.ctx.Err() != nil || (r.draining && t.Status != Running)
 		r.mu.Unlock()
 		if stop {
-			return !ok && err == nil, err
+			return false, nil
 		}
 		if err := r.run(t); err != nil {
 			return false, err
@@ -631,8 +636,11 @@ func (r *Runner) run(t Turn) error {
 	id := t.RequestID
 	var ctx context.Context
 	var cancel context.CancelFunc
+	var refused bool
 	t, err := r.update(r.ctx, id, func(t *Turn) bool {
-		if t.Status.Final() {
+		// A drain admits no new turn; serve sees the drain and stops.
+		if t.Status.Final() || r.draining && t.Status == Pending {
+			refused = true
 			return false
 		}
 		// Registered before the turn starts, so a Cancel that sees it running
@@ -651,7 +659,7 @@ func (r *Runner) run(t Turn) error {
 	if err != nil {
 		return fmt.Errorf("faden: start turn %s: %w", id, err)
 	}
-	if t.Status.Final() {
+	if refused {
 		return nil
 	}
 	backend, ok := r.backends[t.Backend]
