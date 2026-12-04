@@ -11,12 +11,12 @@
 package memstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -124,7 +124,7 @@ func (s *Store) Session(_ context.Context, id string) (faden.Session, error) {
 		return faden.Session{}, fmt.Errorf("memstore: session %s: %w", id, faden.ErrNotFound)
 	}
 	out := sess.meta
-	out.Cursors = maps.Clone(sess.meta.Cursors)
+	out.Cursors = cloneCursors(sess.meta.Cursors)
 	return out, nil
 }
 
@@ -202,7 +202,7 @@ func (s *Store) SetCursor(_ context.Context, id, backend string, cursor json.Raw
 	if sess.meta.Cursors == nil {
 		sess.meta.Cursors = map[string]json.RawMessage{}
 	}
-	sess.meta.Cursors[backend] = cursor
+	sess.meta.Cursors[backend] = bytes.Clone(cursor) // the caller may reuse its buffer
 	return nil
 }
 
@@ -225,3 +225,16 @@ func (s *Store) Release(context.Context, string) error { return nil }
 func (s *Store) Close() error { return nil }
 
 var _ faden.Store = (*Store)(nil)
+
+// cloneCursors copies the cursors and their bytes, so a caller that changes
+// a returned cursor cannot change the stored one.
+func cloneCursors(in map[string]json.RawMessage) map[string]json.RawMessage {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(in))
+	for backend, cursor := range in {
+		out[backend] = bytes.Clone(cursor)
+	}
+	return out
+}

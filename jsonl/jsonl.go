@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"iter"
-	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -621,7 +620,7 @@ func (s *Store) Session(_ context.Context, id string) (faden.Session, error) {
 		return faden.Session{}, fmt.Errorf("jsonl: %w", err)
 	}
 	out := sess.meta
-	out.Cursors = maps.Clone(sess.meta.Cursors)
+	out.Cursors = cloneCursors(sess.meta.Cursors)
 	return out, nil
 }
 
@@ -798,4 +797,17 @@ func (s *Store) NextEvent(ctx context.Context, id string, after int64) (*faden.E
 		return nil, fmt.Errorf("jsonl: next event: %w", err)
 	}
 	return &rec.Event, nil
+}
+
+// cloneCursors copies the cursors and their bytes, so a caller that changes
+// a returned cursor cannot change the stored one.
+func cloneCursors(in map[string]json.RawMessage) map[string]json.RawMessage {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(in))
+	for backend, cursor := range in {
+		out[backend] = bytes.Clone(cursor)
+	}
+	return out
 }

@@ -329,6 +329,26 @@ func Run(t *testing.T, newStorage func(t *testing.T) Storage) {
 		}
 	})
 
+	t.Run("CursorBytesAreNotSharedWithCallers", func(t *testing.T) {
+		s := newStorage(t).Open()
+		defer s.Close()
+		s.SubmitTurn(ctx, turn("r1", "s1"))
+		in := json.RawMessage(`{"n":1}`)
+		if err := s.SetCursor(ctx, "s1", "a", in); err != nil {
+			t.Fatal(err)
+		}
+		in[5] = '9'
+		sess, _ := s.Session(ctx, "s1")
+		if string(sess.Cursors["a"]) != `{"n":1}` {
+			t.Fatalf("cursor after changing the saved bytes = %s", sess.Cursors["a"])
+		}
+		sess.Cursors["a"][5] = '8'
+		again, _ := s.Session(ctx, "s1")
+		if string(again.Cursors["a"]) != `{"n":1}` {
+			t.Fatalf("cursor after changing the returned bytes = %s", again.Cursors["a"])
+		}
+	})
+
 	t.Run("LaterSubmitKeepsSession", func(t *testing.T) {
 		st := newStorage(t)
 		s := st.Open()
