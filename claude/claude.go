@@ -157,29 +157,14 @@ func (b *Backend) Run(ctx context.Context, t faden.Turn, a *faden.Attempt) error
 	}
 	argv = append(argv, b.cfg.Args...)
 	setup := a.Setup()
-	runtime := b.cfg.Runtime
 	env := []string{"CLAUDE_CODE_ENTRYPOINT=faden"}
-	if b.cfg.Threads != nil {
-		token, err := b.cfg.Threads.Grant(t.Session)
-		if err != nil {
-			return err
-		}
-		defer b.cfg.Threads.Revoke(t.Session)
-		file, err := os.CreateTemp("", "faden-mcp-*.json")
-		if err != nil {
-			return fmt.Errorf("claude: MCP config: %w", err)
-		}
-		defer os.Remove(file.Name())
-		_, err = file.Write(b.cfg.Threads.Config())
-		if cerr := file.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			return fmt.Errorf("claude: MCP config: %w", err)
-		}
-		argv = append(argv, "--mcp-config", file.Name())
-		env = append(env, mcp.TokenEnv+"="+token)
+	threadArgs, threadEnv, release, err := b.threadAccess(t.Session)
+	if err != nil {
+		return err
 	}
+	defer release()
+	argv = append(argv, threadArgs...)
+	env = append(env, threadEnv...)
 	// Claude ignores a new system prompt on a resumed session.
 	if setup.System != "" && !resume {
 		argv = append(argv, "--append-system-prompt", setup.System)
@@ -198,64 +183,23 @@ func (b *Backend) Run(ctx context.Context, t faden.Turn, a *faden.Attempt) error
 	prompt = attach.WithLines(prompt, files.Others)
 	first, stop := userMessage(prompt, files.Images)
 	defer stop()
-	stdin, send, err := os.Pipe()
-	if err != nil {
-		return err
-	}
-	defer stdin.Close()
-	defer send.Close()
-	in := &input{writer: send}
-	in.writeMu.Lock()
-	b.mu.Lock()
-	b.inputs[t.RequestID] = in
-	b.mu.Unlock()
-	defer func() { b.mu.Lock(); delete(b.inputs, t.RequestID); b.mu.Unlock() }()
-	st.closeInput = in.close
-	sent := make(chan struct{})
-	var sendErr error
-	go func() { _, sendErr = io.Copy(send, first); in.writeMu.Unlock(); close(sent) }()
-	defer func() { send.Close(); <-sent }()
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	reader, writer := io.Pipe()
-	type outcome struct {
-		result faden.Result
-		err    error
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		res, err := runtime.Run(runCtx, faden.Command{Key: t.RequestID, Dir: setup.Dir, Argv: argv, Env: env, Stdin: stdin, Stdout: writer, MaxOutput: maxStderr})
-		writer.CloseWithError(err)
-		done <- outcome{res, err}
-	}()
-	scan := bufio.NewScanner(reader)
-	scan.Buffer(make([]byte, 4096), 16*1024*1024)
-	var parseErr error
-	for scan.Scan() {
-		if err := emitFragment(scan.Bytes(), a); err != nil {
-			parseErr = err
-			break
+	cmd := faden.Command{Key: t.RequestID, Dir: setup.Dir, Argv: argv, Env: env, MaxOutput: maxStderr}
+	ex := b.converse(ctx, cmd, first, func(line []byte, endInput func()) error {
+		if err := emitFragment(line, a); err != nil {
+			return err
 		}
-		err := st.line(scan.Bytes())
-		if err == nil && c.LastAssistantID != savedAssistantID {
+		st.closeInput = endInput
+		if err := st.line(line); err != nil {
+			return err
+		}
+		if c.LastAssistantID != savedAssistantID {
 			savedAssistantID = c.LastAssistantID
-			err = save()
+			return save()
 		}
-		if err != nil {
-			parseErr = err
-			break
-		}
-	}
-	if parseErr == nil {
-		parseErr = scan.Err()
-	}
-	cancel()
-	reader.Close()
-	out := <-done
-	in.close()
-	<-sent
-	if parseErr != nil {
-		return fmt.Errorf("claude: stream: %w", parseErr)
+		return nil
+	})
+	if ex.readErr != nil {
+		return fmt.Errorf("claude: stream: %w", ex.readErr)
 	}
 	// Claude has exited, so it has answered every message it took in.
 	if st.last != nil {
@@ -267,19 +211,115 @@ func (b *Backend) Run(ctx context.Context, t faden.Turn, a *faden.Attempt) error
 			}
 		}
 	}
-	if sendErr != nil {
-		return fmt.Errorf("claude: stream: %w", sendErr)
+	if ex.sendErr != nil {
+		return fmt.Errorf("claude: stream: %w", ex.sendErr)
 	}
-	if out.err != nil {
-		return fmt.Errorf("claude: run: %w", out.err)
+	if ex.runErr != nil {
+		return fmt.Errorf("claude: run: %w", ex.runErr)
 	}
-	if out.result.ExitCode != 0 {
-		return fmt.Errorf("claude: exit code %d", out.result.ExitCode)
+	if ex.result.ExitCode != 0 {
+		return fmt.Errorf("claude: exit code %d", ex.result.ExitCode)
 	}
 	if st.last == nil {
 		return errors.New("claude: stream ended without result")
 	}
 	return nil
+}
+
+// threadAccess lets Claude read the session through read_thread for one run.
+// It returns the arguments and environment that carry the grant, and a
+// release that removes the config file and revokes the grant. Without
+// Config.Threads it adds nothing.
+func (b *Backend) threadAccess(session string) (args, env []string, release func(), err error) {
+	if b.cfg.Threads == nil {
+		return nil, nil, func() {}, nil
+	}
+	token, err := b.cfg.Threads.Grant(session)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	file, err := os.CreateTemp("", "faden-mcp-*.json")
+	if err != nil {
+		b.cfg.Threads.Revoke(session)
+		return nil, nil, nil, fmt.Errorf("claude: MCP config: %w", err)
+	}
+	release = func() {
+		os.Remove(file.Name())
+		b.cfg.Threads.Revoke(session)
+	}
+	_, err = file.Write(b.cfg.Threads.Config())
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		release()
+		return nil, nil, nil, fmt.Errorf("claude: MCP config: %w", err)
+	}
+	return []string{"--mcp-config", file.Name()}, []string{mcp.TokenEnv + "=" + token}, release, nil
+}
+
+// exit is how one Claude process ended.
+type exit struct {
+	result  faden.Result
+	runErr  error // the runtime's error
+	readErr error // reading stdout, or the first error handle returned
+	sendErr error // writing the first message
+}
+
+// converse runs cmd with first as Claude's first message on stdin, and calls
+// handle with each line Claude prints until it exits or handle fails. A line
+// is valid only during the call. endInput ends Claude's stdin: Claude
+// answers every message it has read, then exits. While Claude runs, Steer
+// writes to the same stdin under cmd.Key. converse returns once the process
+// has ended and the first message is written or abandoned.
+func (b *Backend) converse(ctx context.Context, cmd faden.Command, first io.Reader, handle func(line []byte, endInput func()) error) exit {
+	stdin, send, err := os.Pipe()
+	if err != nil {
+		return exit{runErr: err}
+	}
+	defer stdin.Close()
+	defer send.Close()
+	in := &input{writer: send}
+	in.writeMu.Lock()
+	b.mu.Lock()
+	b.inputs[cmd.Key] = in
+	b.mu.Unlock()
+	defer func() { b.mu.Lock(); delete(b.inputs, cmd.Key); b.mu.Unlock() }()
+	sent := make(chan struct{})
+	var ex exit
+	go func() { _, ex.sendErr = io.Copy(send, first); in.writeMu.Unlock(); close(sent) }()
+	defer func() { send.Close(); <-sent }()
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reader, writer := io.Pipe()
+	type outcome struct {
+		result faden.Result
+		err    error
+	}
+	done := make(chan outcome, 1)
+	cmd.Stdin, cmd.Stdout = stdin, writer
+	go func() {
+		res, err := b.cfg.Runtime.Run(runCtx, cmd)
+		writer.CloseWithError(err)
+		done <- outcome{res, err}
+	}()
+	scan := bufio.NewScanner(reader)
+	scan.Buffer(make([]byte, 4096), 16*1024*1024)
+	for scan.Scan() {
+		if ex.readErr = handle(scan.Bytes(), in.close); ex.readErr != nil {
+			break
+		}
+	}
+	if ex.readErr == nil {
+		ex.readErr = scan.Err()
+	}
+	cancel()
+	reader.Close()
+	out := <-done
+	in.close()
+	<-sent
+	ex.result, ex.runErr = out.result, out.err
+	return ex
 }
 
 type block struct {
