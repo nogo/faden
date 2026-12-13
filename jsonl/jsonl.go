@@ -50,11 +50,12 @@ type record struct {
 }
 
 type session struct {
-	meta   faden.Session
-	path   string
-	file   *os.File // open and flocked while this store owns the session, else nil
-	size   int64    // end of the last complete line read; bytes beyond it are a torn line or not read yet
-	events []int64  // file offset of each event line; event n is at events[n-1]
+	meta               faden.Session
+	lastEventRequestID string
+	path               string
+	file               *os.File // open and flocked while this store owns the session, else nil
+	size               int64    // end of the last complete line read; bytes beyond it are a torn line or not read yet
+	events             []int64  // file offset of each event line; event n is at events[n-1]
 }
 
 // turnRef is where the latest record of a turn is.
@@ -205,13 +206,18 @@ func (s *Store) catchUp(sess *session) error {
 	good, err := lines(io.NewSectionReader(f, sess.size, info.Size()-sess.size), sess.size, func(off int64, line []byte) error {
 		var rec struct {
 			record
-			Event *struct{} `json:"event"` // validates the body without keeping it
+			Event *struct {
+				RequestID string `json:"requestId"`
+			} `json:"event"`
 		}
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return err
 		}
-		if rec.Type == "event" && rec.Event == nil {
-			return errors.New("event record without event")
+		if rec.Type == "event" {
+			if rec.Event == nil {
+				return errors.New("event record without event")
+			}
+			sess.lastEventRequestID = rec.Event.RequestID
 		}
 		return s.apply(sess, rec.record, off)
 	})
@@ -622,6 +628,17 @@ func (s *Store) Session(_ context.Context, id string) (faden.Session, error) {
 	out := sess.meta
 	out.Cursors = cloneCursors(sess.meta.Cursors)
 	return out, nil
+}
+
+// LastEventRequestID returns the latest event's request ID, or "" for an empty session.
+func (s *Store) LastEventRequestID(_ context.Context, id string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, err := s.lookup(id)
+	if err != nil {
+		return "", fmt.Errorf("jsonl: last event: %w", err)
+	}
+	return sess.lastEventRequestID, nil
 }
 
 // AppendEvent implements faden.Store.

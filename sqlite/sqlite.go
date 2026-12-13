@@ -272,6 +272,26 @@ func (s *Store) Unfinished(ctx context.Context) ([]faden.Turn, error) {
 	return out, nil
 }
 
+// LastEventRequestID returns the latest event's request ID, or "" for an empty session.
+func (s *Store) LastEventRequestID(ctx context.Context, id string) (string, error) {
+	var data []byte
+	err := s.row(ctx, `SELECT data FROM `+s.prefix+`events WHERE session=? ORDER BY seq DESC LIMIT 1`, id).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = s.Session(ctx, id)
+		return "", err
+	}
+	if err != nil {
+		return "", fmt.Errorf("sqlite: last event: %w", err)
+	}
+	var event struct {
+		RequestID string `json:"requestId"`
+	}
+	if err := json.Unmarshal(data, &event); err != nil {
+		return "", fmt.Errorf("sqlite: last event: %w", err)
+	}
+	return event.RequestID, nil
+}
+
 // AppendEvent implements faden.Store.
 func (s *Store) AppendEvent(ctx context.Context, e faden.Event) (faden.Event, error) {
 	err := s.write(ctx, func(s *Store) error {

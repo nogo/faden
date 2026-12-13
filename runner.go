@@ -59,8 +59,25 @@ type history struct {
 	hasInput  bool             // this turn's user message is stored
 }
 
-// readHistory reads the session once before t runs.
+// A store can identify the last turn that emitted an event without a scan.
+type lastEventReader interface {
+	LastEventRequestID(context.Context, string) (string, error)
+}
+
+// Only a restart or a backend switch needs the full history on disk.
 func (r *Runner) readHistory(t Turn) (history, error) {
+	if s, ok := r.store.(lastEventReader); ok && t.Attempts == 1 {
+		id, err := s.LastEventRequestID(r.ctx, t.Session)
+		if err != nil || id == "" {
+			return history{}, err
+		}
+		if id != t.RequestID {
+			previous, err := r.backendOf(id)
+			if err != nil || previous == t.Backend {
+				return history{}, err
+			}
+		}
+	}
 	h := history{last: map[string]int64{}}
 	for e, err := range r.store.Events(r.ctx, t.Session, 0) {
 		if err != nil {

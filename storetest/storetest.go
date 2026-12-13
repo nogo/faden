@@ -151,6 +151,35 @@ func Run(t *testing.T, newStorage func(t *testing.T) Storage) {
 		}
 	})
 
+	t.Run("LastEventRequestIDFollowsEventsNotSubmissions", func(t *testing.T) {
+		s := newStorage(t).Open()
+		defer s.Close()
+		reader, ok := s.(interface {
+			LastEventRequestID(context.Context, string) (string, error)
+		})
+		if !ok {
+			t.Skip("store scans history")
+		}
+		check := func(want string) {
+			t.Helper()
+			if got, err := reader.LastEventRequestID(ctx, "s1"); err != nil || got != want {
+				t.Fatalf("last event request = %q, %v, want %q", got, err, want)
+			}
+		}
+		for _, id := range []string{"r1", "r2", "queued"} {
+			if _, err := s.SubmitTurn(ctx, turn(id, "s1")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check("")
+		for _, id := range []string{"r1", "r2"} {
+			if _, err := s.AppendEvent(ctx, faden.Event{Session: "s1", RequestID: id, Kind: faden.UserMessage}); err != nil {
+				t.Fatal(err)
+			}
+			check(id)
+		}
+	})
+
 	t.Run("EventsKeepOrderAndSequencePerSession", func(t *testing.T) {
 		s := newStorage(t).Open()
 		defer s.Close()

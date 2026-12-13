@@ -459,8 +459,16 @@ A host may store every `SaveCursor` call, so a backend saves only a cursor that 
 - Measured peak RSS (`VmHWM`) of one llama turn on a jsonl session, two runs each. After a handover from a thread of 200 tool results of 100 KB: 38.3 MB before, 19.6–21.6 MB after. On a llama session of 2,000 events of 8 KB: 104–115 MB before, 100–102 MB after; the messages themselves remain, because the model gets the whole transcript on every call. `TestRunHoldsTheSelectionNotTheThreadAfterAHandover` guards what Run holds while the model answers.
 - Not changed: the transcript is not bounded. A context budget for llama (#40, part 2) changes what the model sees and needs its own decision.
 
-## Decided 2026-12-13 — first launch
+## Decided 2026-12-13 — first launch and the last event
 
 A crash during preparation can raise the attempt count before the backend ever runs.
 If the turn has no events except a possible handover, a backend that needs a prompt gets the original request.
 Once the turn has its own messages, continuation uses the stored events and the continuation prompt.
+
+A store can implement `LastEventRequestID(context.Context, string) (string, error)` without changing `Store`.
+For a new turn, the runner can skip the history scan if the last event belongs to the same backend.
+Queued turns do not count. JSONL keeps one request ID per session. SQLite reads the last event by sequence number.
+Restarts, backend switches and stores without the method keep the one-pass scan.
+
+With 200 tool results of 100 KiB each, `BenchmarkSameBackendTurn` on JSONL took 20.6 ms and allocated 21.7 MB per turn before.
+It took 0.104 ms and allocated 30 KB after (five turns each, idle backend).

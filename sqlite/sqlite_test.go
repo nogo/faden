@@ -36,7 +36,7 @@ func open(t *testing.T, db *sql.DB, prefix string) *sqlite.Store {
 
 // closingStore closes the host connection too, so reopen reads a new connection.
 type closingStore struct {
-	faden.Store
+	*sqlite.Store
 	db *sql.DB
 }
 
