@@ -28,7 +28,7 @@ func TestFilesAreStoredAsPathsSentAgainOnContinuationAndShownInUserMessage(t *te
 	}
 	defer r.Close()
 	wait(t, r, "r1")
-	if sent.Attempts != 2 || sent.Input != "Continue where you left off." || !reflect.DeepEqual(sent.Files, files) {
+	if sent.Attempts != 2 || sent.Input != "look" || !reflect.DeepEqual(sent.Files, files) {
 		t.Fatalf("continuation sent %+v, want the files again", sent)
 	}
 	events, err := faden.CollectEvents(store.Events(t.Context(), "s1", 0))

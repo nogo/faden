@@ -193,7 +193,7 @@ func TestOpenRaisesAttemptsBeforeBackendRunsAndPromptDependsOnBackend(t *testing
 		promptless bool
 		wantInput  string
 	}{
-		"prompt": {false, "Continue where you left off."},
+		"prompt": {false, "original"},
 		"none":   {true, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -252,7 +252,7 @@ const crashDirEnv = "FADEN_CRASH_CHILD_DIR"
 func TestCrashChildProcess(t *testing.T) {
 	dir := os.Getenv(crashDirEnv)
 	if dir == "" {
-		t.Skip("helper for TestKilledSteeredTurnFinishesAfterRestart")
+		t.Skip("helper for restart tests")
 	}
 	store := openStore(t, dir)
 	started := make(chan struct{})
@@ -263,7 +263,15 @@ func TestCrashChildProcess(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}}, steer: deliver}
-	r, err := faden.Open(store, map[string]faden.Backend{"fake": b})
+	var options faden.Options
+	if os.Getenv("FADEN_KILL_IN_PREPARE") == "1" {
+		options.Prepare = func(ctx context.Context, _ faden.Turn) (faden.Setup, error) {
+			os.Stdout.WriteString("ready\n")
+			<-ctx.Done()
+			return faden.Setup{}, ctx.Err()
+		}
+	}
+	r, err := faden.Open(store, map[string]faden.Backend{"fake": b}, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,10 +286,11 @@ func TestCrashChildProcess(t *testing.T) {
 	select {} // killed by the parent
 }
 
-func TestKilledSteeredTurnFinishesAfterRestart(t *testing.T) {
+func killTurn(t *testing.T, env string) string {
+	t.Helper()
 	dir := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCrashChildProcess$")
-	cmd.Env = append(os.Environ(), crashDirEnv+"="+dir)
+	cmd.Env = append(os.Environ(), crashDirEnv+"="+dir, env)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -299,7 +308,33 @@ func TestKilledSteeredTurnFinishesAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd.Wait()
+	return dir
+}
 
+func TestKilledDuringPrepareSendsOriginalRequest(t *testing.T) {
+	dir := killTurn(t, "FADEN_KILL_IN_PREPARE=1")
+	store := openStore(t, dir)
+	var prompt string
+	b := &fake{run: func(ctx context.Context, turn faden.Turn, a *faden.Attempt) error {
+		var err error
+		prompt, err = handover.Prompt(ctx, turn, a)
+		return err
+	}}
+	r, err := faden.Open(store, map[string]faden.Backend{"fake": b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if got := wait(t, r, "r1"); got.Status != faden.Done || got.Attempts != 2 || prompt != "work" {
+		t.Fatalf("turn = %+v, prompt = %q", got, prompt)
+	}
+	if msgs := userMessages(t, store, "s1"); len(msgs) != 1 || msgs[0].Text != "work" {
+		t.Fatalf("messages = %+v", msgs)
+	}
+}
+
+func TestKilledSteeredTurnFinishesAfterRestart(t *testing.T) {
+	dir := killTurn(t, "FADEN_KILL_IN_PREPARE=0")
 	store := openStore(t, dir)
 	var sent string
 	b := &fake{run: func(_ context.Context, turn faden.Turn, _ *faden.Attempt) error {
@@ -927,7 +962,7 @@ func TestContinuationKeepsTheEffort(t *testing.T) {
 	}
 	defer r.Close()
 	got := wait(t, r, "r1")
-	if got.Attempts != 2 || sent.Input != "Continue where you left off." || sent.Effort != "high" {
+	if got.Attempts != 2 || sent.Input != "original" || sent.Effort != "high" {
 		t.Fatalf("turn = %+v, sent %+v", got, sent)
 	}
 }

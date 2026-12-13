@@ -675,10 +675,6 @@ func (r *Runner) run(t Turn) error {
 		if err := backend.Stop(r.ctx, t); err != nil {
 			return r.finish(t, Failed, fmt.Sprintf("faden: stop turn %s: %v", t.RequestID, err))
 		}
-		send.Input = continuePrompt
-		if backend.ContinuesWithoutPrompt() {
-			send.Input = ""
-		}
 	}
 	a := &Attempt{runner: r, store: r.store, turn: t, cursor: session.Cursors[t.Backend], usage: append([]ModelUsage(nil), t.Usage...)}
 	if r.prepare != nil {
@@ -693,7 +689,6 @@ func (r *Runner) run(t Turn) error {
 	}
 	// One pass serves catch-up, continuation and the input check. catchUp can
 	// emit only this turn's handover marker, which neither later step reads.
-	continues := t.Attempts > 1 && !backend.ContinuesWithoutPrompt()
 	h, err := r.readHistory(t)
 	if err != nil {
 		return fmt.Errorf("faden: turn %s: %w", t.RequestID, err)
@@ -704,8 +699,15 @@ func (r *Runner) run(t Turn) error {
 	if err := r.catchUp(a, h); err != nil {
 		return fmt.Errorf("faden: handover turn %s: %w", t.RequestID, err)
 	}
-	if continues {
-		r.addOwnEvents(a, h)
+	if t.Attempts > 1 {
+		// A handover alone does not mean the backend started.
+		switch {
+		case backend.ContinuesWithoutPrompt():
+			send.Input = ""
+		case h.firstOwn != 0:
+			send.Input = continuePrompt
+			r.addOwnEvents(a, h)
+		}
 	}
 	if err := r.recordInput(a, h); err != nil {
 		return fmt.Errorf("faden: record input of turn %s: %w", t.RequestID, err)
