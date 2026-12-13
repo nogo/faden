@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nogo/faden"
+	"github.com/nogo/faden/internal/join"
 )
 
 // Store implements faden.Store without owning the database or transaction.
@@ -195,7 +196,7 @@ func (s *Store) SubmitTurn(ctx context.Context, t faden.Turn) (faden.Turn, error
 		if err := s.put(ctx, `INSERT INTO `+s.prefix+`sessions (id,data) VALUES (?,?) ON CONFLICT(id) DO NOTHING`, sess, sess.ID); err != nil {
 			return err
 		}
-		_, err = s.tx.ExecContext(ctx, `INSERT INTO `+s.prefix+`turns (request_id,created,status,data) VALUES (?,?,?,?)`, t.RequestID, t.Created.Format("2006-01-02T15:04:05.000000000Z"), t.Status, data)
+		err = s.insertTurn(ctx, t, data)
 		out = t
 		return err
 	})
@@ -203,6 +204,11 @@ func (s *Store) SubmitTurn(ctx context.Context, t faden.Turn) (faden.Turn, error
 		return faden.Turn{}, fmt.Errorf("sqlite: submit %s: %w", t.RequestID, err)
 	}
 	return out, nil
+}
+
+func (s *Store) insertTurn(ctx context.Context, t faden.Turn, data []byte) error {
+	_, err := s.tx.ExecContext(ctx, `INSERT INTO `+s.prefix+`turns (request_id,created,status,data) VALUES (?,?,?,?)`, t.RequestID, t.Created.Format("2006-01-02T15:04:05.000000000Z"), t.Status, data)
+	return err
 }
 
 // Turn implements faden.Store.
@@ -301,10 +307,7 @@ func (s *Store) AppendEvent(ctx context.Context, e faden.Event) (faden.Event, er
 		if err := s.fence(ctx, e.Session); err != nil {
 			return err
 		}
-		if err := s.row(ctx, `SELECT COALESCE(MAX(seq),0)+1 FROM `+s.prefix+`events WHERE session=?`, e.Session).Scan(&e.Seq); err != nil {
-			return err
-		}
-		return s.put(ctx, `INSERT INTO `+s.prefix+`events (session,seq,data) VALUES (?,?,?)`, e, e.Session, e.Seq)
+		return s.insertEvent(ctx, &e)
 	})
 	if err != nil {
 		return faden.Event{}, fmt.Errorf("sqlite: append event: session %s: %w", e.Session, err)
@@ -389,4 +392,56 @@ func (s *Store) NextEvent(ctx context.Context, id string, after int64) (*faden.E
 		return nil, nil
 	}
 	return &events[0], nil
+}
+
+func (s *Store) insertEvent(ctx context.Context, e *faden.Event) error {
+	if err := s.row(ctx, `SELECT COALESCE(MAX(seq),0)+1 FROM `+s.prefix+`events WHERE session=?`, e.Session).Scan(&e.Seq); err != nil {
+		return err
+	}
+	return s.put(ctx, `INSERT INTO `+s.prefix+`events (session,seq,data) VALUES (?,?,?)`, e, e.Session, e.Seq)
+}
+
+// JoinTurn implements faden.JoiningStore. Delivery must wait for commit,
+// so a runner cannot join through a transaction owned by the host.
+func (s *Store) JoinTurn(ctx context.Context, running, requestID, input string) (faden.Turn, bool, error) {
+	if s.tx != nil {
+		return faden.Turn{}, false, errors.New("sqlite: join requires an unbound store")
+	}
+	var out faden.Turn
+	var created bool
+	err := s.write(ctx, func(s *Store) error {
+		known, err := s.Turn(ctx, requestID)
+		if err == nil {
+			out = known
+			return nil
+		}
+		if !errors.Is(err, faden.ErrNotFound) {
+			return err
+		}
+		parent, err := s.Turn(ctx, running)
+		if err != nil {
+			return err
+		}
+		if err := s.fence(ctx, parent.Session); err != nil {
+			return err
+		}
+		out, err = join.Turn(parent, requestID, input)
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(out)
+		if err != nil {
+			return err
+		}
+		if err := s.insertTurn(ctx, out, data); err != nil {
+			return err
+		}
+		e := join.Message(out)
+		created = true
+		return s.insertEvent(ctx, &e)
+	})
+	if err != nil {
+		return faden.Turn{}, false, fmt.Errorf("sqlite: join %s: %w", requestID, err)
+	}
+	return out, created, nil
 }

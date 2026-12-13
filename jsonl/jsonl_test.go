@@ -1,6 +1,7 @@
 package jsonl_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -75,5 +76,43 @@ func TestCorruptMiddleLineFailsOpen(t *testing.T) {
 	if s, err := jsonl.Open(dir); err == nil {
 		s.Close()
 		t.Fatal("Open accepted a corrupt middle line")
+	}
+}
+
+func TestTornJoinLeavesNeitherTurnNorMessage(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s, err := jsonl.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	parent, err := s.SubmitTurn(ctx, faden.Turn{Session: "s", RequestID: "r", Backend: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent.Status = faden.Running
+	if err := s.SaveTurn(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "s.jsonl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString(`{"type":"join","seq":1,"turn":{"session":"s","requestId":"blue","status":"joined","joined":"r","input":"use blue"}}`)
+	if closeErr := f.Close(); closeErr != nil || err != nil {
+		t.Fatalf("write fixture: %v, %v", err, closeErr)
+	}
+	if err := s.Claim(ctx, "s"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Turn(ctx, "blue"); !errors.Is(err, faden.ErrNotFound) {
+		t.Fatalf("turn after torn join: %v", err)
+	}
+	if e, err := s.NextEvent(ctx, "s", 0); err != nil || e != nil {
+		t.Fatalf("event after torn join = %+v, %v", e, err)
+	}
+	if _, created, err := s.JoinTurn(ctx, "r", "blue", "use blue"); err != nil || !created {
+		t.Fatalf("retry created = %v, %v", created, err)
 	}
 }

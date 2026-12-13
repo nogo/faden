@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/nogo/faden"
+	"github.com/nogo/faden/internal/join"
 )
 
 type session struct {
@@ -237,4 +238,27 @@ func cloneCursors(in map[string]json.RawMessage) map[string]json.RawMessage {
 		out[backend] = bytes.Clone(cursor)
 	}
 	return out
+}
+
+// JoinTurn implements faden.JoiningStore.
+func (s *Store) JoinTurn(_ context.Context, running, requestID, input string) (faden.Turn, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if known, ok := s.turns[requestID]; ok {
+		return copyTurn(known), false, nil
+	}
+	parent, ok := s.turns[running]
+	if !ok {
+		return faden.Turn{}, false, faden.ErrNotFound
+	}
+	t, err := join.Turn(parent, requestID, input)
+	if err != nil {
+		return faden.Turn{}, false, err
+	}
+	sess := s.sessions[t.Session]
+	e := join.Message(t)
+	e.Seq = int64(len(sess.events)) + 1
+	sess.events = append(sess.events, e)
+	s.turns[requestID] = t
+	return t, true, nil
 }

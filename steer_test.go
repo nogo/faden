@@ -2,6 +2,8 @@ package faden_test
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nogo/faden"
@@ -169,5 +171,65 @@ func TestSteerWithoutRunningTurnQueues(t *testing.T) {
 	}
 	if done := wait(t, r, "first"); done.Status != faden.Done {
 		t.Fatalf("turn = %+v", done)
+	}
+}
+
+func TestConcurrentSteerRetryDeliversOnce(t *testing.T) {
+	store := openStore(t, t.TempDir())
+	started := make(chan struct{})
+	var ready sync.WaitGroup
+	ready.Add(2)
+	var deliveries atomic.Int32
+	b := &steeringFake{fake: blocking(started)}
+	b.steer = func(_ context.Context, _ faden.Turn, _ string, save func() error) error {
+		// Both submissions have checked the request ID before either stores it.
+		ready.Done()
+		ready.Wait()
+		if err := save(); err != nil {
+			return err
+		}
+		deliveries.Add(1)
+		return nil
+	}
+	r, err := faden.Open(store, map[string]faden.Backend{"fake": b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := r.Submit(t.Context(), sub("s", "running", "work")); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	var calls sync.WaitGroup
+	for range 2 {
+		calls.Go(func() {
+			got, err := r.Submit(t.Context(), steered("s", "blue", "use blue"))
+			if err != nil || got.Status != faden.Joined || got.Joined != "running" {
+				t.Errorf("Submit = %+v, %v", got, err)
+			}
+		})
+	}
+	calls.Wait()
+	if msgs := userMessages(t, store, "s"); len(msgs) != 2 || deliveries.Load() != 1 {
+		t.Fatalf("%d messages, %d deliveries, want 2 and 1", len(msgs), deliveries.Load())
+	}
+}
+
+func TestSteerQueuesWithoutAtomicJoin(t *testing.T) {
+	store := struct{ faden.Store }{openStore(t, t.TempDir())}
+	started := make(chan struct{})
+	b := &steeringFake{fake: blocking(started), steer: deliver}
+	r, err := faden.Open(store, map[string]faden.Backend{"fake": b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := r.Submit(t.Context(), sub("s", "running", "work")); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	got, err := r.Submit(t.Context(), steered("s", "blue", "use blue"))
+	if err != nil || got.Status != faden.Pending || len(userMessages(t, store, "s")) != 1 {
+		t.Fatalf("queued steer = %+v, %v", got, err)
 	}
 }

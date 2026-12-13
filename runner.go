@@ -345,7 +345,7 @@ func (r *Runner) adopt(session string) (bool, error) {
 // existing turn and runs nothing. If another process owns the session, that
 // process runs the turn.
 //
-// With s.Steer, the input joins the session's running turn when this runner
+// With s.Steer and a JoiningStore, the input joins a running turn when this runner
 // runs it on a backend that takes input during a turn, with the same backend,
 // model and effort, and s has no Context or Files. Submit then returns a turn with
 // status Joined; its Progress.Joined names the turn that answers it. In every

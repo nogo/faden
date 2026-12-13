@@ -35,14 +35,16 @@ import (
 	"time"
 
 	"github.com/nogo/faden"
+	"github.com/nogo/faden/internal/join"
 )
 
 const lockName = "LOCK"
 
 // record is one line of a session file.
 type record struct {
-	Type    string          `json:"type"` // "session", "turn", "event" or "cursor"
+	Type    string          `json:"type"` // "session", "turn", "join", "event" or "cursor"
 	Session *faden.Session  `json:"session,omitempty"`
+	Seq     int64           `json:"seq,omitempty"` // a join shares its turn line with this event
 	Turn    *faden.Turn     `json:"turn,omitempty"`
 	Event   *faden.Event    `json:"event,omitempty"`
 	Backend string          `json:"backend,omitempty"`
@@ -272,6 +274,13 @@ func (s *Store) apply(sess *session, rec record, off int64) error {
 		cursors := sess.meta.Cursors
 		sess.meta = *rec.Session
 		sess.meta.Cursors = cursors
+	case "join":
+		if rec.Turn == nil || rec.Turn.Status != faden.Joined || rec.Turn.Joined == "" || rec.Seq != int64(len(sess.events))+1 {
+			return errors.New("invalid join record")
+		}
+		sess.lastEventRequestID = rec.Turn.Joined
+		sess.events = append(sess.events, off)
+		fallthrough
 	case "turn":
 		if rec.Turn == nil {
 			return errors.New("turn record without turn")
@@ -659,6 +668,23 @@ func (s *Store) AppendEvent(_ context.Context, e faden.Event) (faden.Event, erro
 	return e, nil
 }
 
+// A join stores the input once. Its line serves both indexes.
+func readEvent(line []byte) (faden.Event, error) {
+	var rec record
+	if err := json.Unmarshal(line, &rec); err != nil {
+		return faden.Event{}, err
+	}
+	if rec.Type == "join" && rec.Turn != nil {
+		e := join.Message(*rec.Turn)
+		e.Seq = rec.Seq
+		return e, nil
+	}
+	if rec.Event == nil {
+		return faden.Event{}, errors.New("event record without event")
+	}
+	return *rec.Event, nil
+}
+
 // Events implements faden.Store. It takes the lock only to copy the
 // session's offsets: lines below the file size it saw never change, so it
 // reads them while appends go on.
@@ -702,14 +728,12 @@ func (s *Store) Events(ctx context.Context, id string, after int64) iter.Seq2[fa
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var rec struct {
-				Event faden.Event `json:"event"`
-			}
-			if err := json.Unmarshal(line, &rec); err != nil {
+			e, err := readEvent(line)
+			if err != nil {
 				return err
 			}
 			n++
-			if !yield(rec.Event, nil) {
+			if !yield(e, nil) {
 				return errStop
 			}
 			return nil
@@ -807,13 +831,11 @@ func (s *Store) NextEvent(ctx context.Context, id string, after int64) (*faden.E
 	if err != nil {
 		return nil, fmt.Errorf("jsonl: next event: %w", err)
 	}
-	var rec struct {
-		Event faden.Event `json:"event"`
-	}
-	if err := json.Unmarshal(line, &rec); err != nil {
+	e, err := readEvent(line)
+	if err != nil {
 		return nil, fmt.Errorf("jsonl: next event: %w", err)
 	}
-	return &rec.Event, nil
+	return &e, nil
 }
 
 // cloneCursors copies the cursors and their bytes, so a caller that changes
@@ -827,4 +849,41 @@ func cloneCursors(in map[string]json.RawMessage) map[string]json.RawMessage {
 		out[backend] = bytes.Clone(cursor)
 	}
 	return out
+}
+
+// JoinTurn implements faden.JoiningStore. The directory lock orders request
+// IDs with SubmitTurn, and the session claim protects the event sequence.
+func (s *Store) JoinTurn(_ context.Context, running, requestID, input string) (faden.Turn, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.lockDir(); err != nil {
+		return faden.Turn{}, false, err
+	}
+	defer s.unlockDir()
+	if err := s.refresh(false); err != nil {
+		return faden.Turn{}, false, err
+	}
+	if known, ok, err := s.stored(requestID); ok || err != nil {
+		return copyTurn(known), false, err
+	}
+	ref, ok := s.turns[running]
+	if !ok {
+		return faden.Turn{}, false, faden.ErrNotFound
+	}
+	var t faden.Turn
+	err := s.asOwner(ref.sess, func() error {
+		parent, err := s.turn(running)
+		if err != nil {
+			return err
+		}
+		t, err = join.Turn(parent, requestID, input)
+		if err != nil {
+			return err
+		}
+		return s.write(ref.sess, record{Type: "join", Turn: &t, Seq: int64(len(ref.sess.events)) + 1})
+	})
+	if err != nil {
+		return faden.Turn{}, false, fmt.Errorf("jsonl: join %s: %w", requestID, err)
+	}
+	return t, true, nil
 }

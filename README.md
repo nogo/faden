@@ -72,7 +72,9 @@ With faden's stored events in the continuation, both continued without redoing t
 
 A retried `Submit` with a known `requestId` returns the existing turn and runs nothing, so a client may retry freely.
 
-With `Steer` set, the input joins the session's running turn when its backend can take it (Claude, during a turn). Otherwise it is queued as usual. A joined turn has status `joined`, and `Progress.Joined` names the turn that answers it.
+With `Steer` set, the input joins the session's running turn when the store implements `faden.JoiningStore` and the backend can take it (Claude, during a turn). Otherwise it is queued as usual. A joined turn has status `joined`, and `Progress.Joined` names the turn that answers it.
+
+All three built-in stores save the joined turn and message together. If you wrap a store, expose `JoinTurn` to keep steering enabled. If several processes share a JSONL directory, upgrade all readers before steering. Older versions cannot read the new `join` lines.
 
 ## What happens on a handover
 

@@ -177,3 +177,30 @@ func TestHostTransactionRollbackAndCommit(t *testing.T) {
 	default:
 	}
 }
+
+func TestJoinRollsBackWhenMessageFails(t *testing.T) {
+	ctx := t.Context()
+	db := database(t, filepath.Join(t.TempDir(), "join.db"))
+	s := open(t, db, "test_")
+	defer s.Close()
+	parent, err := s.SubmitTurn(ctx, faden.Turn{Session: "s", RequestID: "r", Backend: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent.Status = faden.Running
+	if err := s.SaveTurn(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_message BEFORE INSERT ON test_events BEGIN SELECT RAISE(ABORT, 'no event'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.JoinTurn(ctx, "r", "blue", "use blue"); err == nil {
+		t.Fatal("join succeeded without its event")
+	}
+	if _, err := s.Turn(ctx, "blue"); !errors.Is(err, faden.ErrNotFound) {
+		t.Fatalf("join survived rollback: %v", err)
+	}
+	if e, err := s.NextEvent(ctx, "s", 0); err != nil || e != nil {
+		t.Fatalf("event after rollback = %+v, %v", e, err)
+	}
+}

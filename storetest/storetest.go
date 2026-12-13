@@ -38,6 +38,7 @@ type Storage struct {
 func Run(t *testing.T, newStorage func(t *testing.T) Storage) {
 	ctx := context.Background()
 	claims(t, newStorage)
+	t.Run("JoinedTurnAndMessageSurviveRetry", func(t *testing.T) { testJoin(t, newStorage(t)) })
 	t.Run("CancelledSurvivesReopen", func(t *testing.T) {
 		st := newStorage(t)
 		s := st.Open()
@@ -600,4 +601,59 @@ func Run(t *testing.T, newStorage func(t *testing.T) Storage) {
 			t.Fatalf("events after tear and write = %+v", events)
 		}
 	})
+}
+
+func testJoin(t *testing.T, st Storage) {
+	ctx := t.Context()
+	s := st.Open()
+	defer func() { s.Close() }()
+	j, ok := s.(faden.JoiningStore)
+	if !ok {
+		t.Skip("store queues steering")
+	}
+	parent, err := s.SubmitTurn(ctx, faden.Turn{Session: "s", RequestID: "r", Backend: "a", Model: "m", Effort: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := j.JoinTurn(ctx, "r", "blue", "use blue"); !errors.Is(err, faden.ErrNotRunning) {
+		t.Fatalf("join pending turn: %v", err)
+	}
+	parent.Status = faden.Running
+	if err := s.SaveTurn(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Claim(ctx, "s"); err != nil {
+		t.Fatal(err)
+	}
+	if st.Shared {
+		other := st.Open()
+		defer other.Close()
+		if _, _, err := other.(faden.JoiningStore).JoinTurn(ctx, "r", "blue", "use blue"); !errors.Is(err, faden.ErrLocked) {
+			t.Fatalf("foreign join: %v", err)
+		}
+	}
+	got, created, err := j.JoinTurn(ctx, "r", "blue", "use blue")
+	if err != nil || !created || got.Status != faden.Joined || got.Joined != "r" || got.Input != "use blue" || got.RequestID != "blue" || got.Model != "m" || got.Effort != "high" || got.Backend != "a" {
+		t.Fatalf("join = %+v, %v, %v", got, created, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = st.Open()
+	again, created, err := s.(faden.JoiningStore).JoinTurn(ctx, "r", "blue", "changed")
+	if err != nil || created || !reflect.DeepEqual(got, again) {
+		t.Fatalf("retry = %+v, %v, %v", again, created, err)
+	}
+	left, err := s.Unfinished(ctx)
+	if err != nil || len(left) != 1 || left[0].RequestID != "r" {
+		t.Fatalf("unfinished = %+v, %v", left, err)
+	}
+	events, err := faden.CollectEvents(s.Events(ctx, "s", 0))
+	want := faden.Event{Session: "s", RequestID: "r", Seq: 1, Kind: faden.UserMessage, Text: "use blue", Time: got.Created}
+	if err != nil || len(events) != 1 || !reflect.DeepEqual(events[0], want) {
+		t.Fatalf("events = %+v, %v", events, err)
+	}
+	if e, err := s.NextEvent(ctx, "s", 0); err != nil || !reflect.DeepEqual(e, &want) {
+		t.Fatalf("next = %+v, %v", e, err)
+	}
 }

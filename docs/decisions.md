@@ -380,7 +380,7 @@ Rejected: keep stdin open and end at the result that answers the last message. N
 
 **The backend decides before the runner stores.** The backend method is `Steer(ctx, t, text, store func() error) error`. It returns `ErrNotRunning` without calling `store` when the turn takes no more input; the runner then queues. Otherwise it calls `store`, then writes. Claude holds stdin open during a steer: if the first result arrives between the store and the write, stdin closes after the write, and Claude answers the message. A stored message therefore always reaches the agent while the process lives. If the process dies, the turn continues, and the continuation carries the message.
 
-**The runner stores the event, then the joined record.** A crash between the two writes leaves a message delivered twice at worst, never lost.
+~~**The runner stores the event, then the joined record.** A crash between the two writes leaves a message delivered twice at worst, never lost.~~ *Changed 2026-12-13 because a retry after a crash could run the same input again. See “Atomic steering” below.*
 
 Rejected: a new `Runner.Send` beside `Submit`. One entry point with an option was enough, and `Submit` already carries the retry key.
 
@@ -472,3 +472,11 @@ Restarts, backend switches and stores without the method keep the one-pass scan.
 
 With 200 tool results of 100 KiB each, `BenchmarkSameBackendTurn` on JSONL took 20.6 ms and allocated 21.7 MB per turn before.
 It took 0.104 ms and allocated 30 KB after (five turns each, idle backend).
+
+## Decided 2026-12-13 — Atomic steering
+
+**A store accepts a steering message and its joined turn together.** The optional `faden.JoiningStore` interface adds `JoinTurn`. A store checks the request ID, the session claim and the running turn in the same operation. Only the caller that creates the join sends the input to the backend. A retry returns the existing turn.
+
+JSONL stores the joined turn and the event sequence number on one synced line. Both indexes use that line. A torn line contributes neither record. Upgrade all readers before steering on a shared directory because earlier readers reject the new record type. SQLite commits both rows in one transaction on the unbound store. Memstore holds its lock across both updates.
+
+A store without `JoinTurn` queues the input as a separate turn. This keeps the required `Store` interface unchanged and avoids partial joins. The guarantee covers storage and submission retries. A process can still die after the agent acts and before it records the result.

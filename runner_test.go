@@ -249,12 +249,24 @@ func TestTurnFailsAfterThreeAttemptsWithoutCallingBackend(t *testing.T) {
 // blocks; the parent kills it with SIGKILL and reopens the store.
 const crashDirEnv = "FADEN_CRASH_CHILD_DIR"
 
+// Pause at the first durable steering write, before the backend can deliver it.
+type crashSteerStore struct{ *jsonl.Store }
+
+func (s crashSteerStore) AppendEvent(ctx context.Context, e faden.Event) (faden.Event, error) {
+	stored, err := s.Store.AppendEvent(ctx, e)
+	if err == nil && e.Kind == faden.UserMessage && e.Text == "use blue" {
+		os.Stdout.WriteString("ready\n")
+		<-ctx.Done()
+	}
+	return stored, err
+}
+
 func TestCrashChildProcess(t *testing.T) {
 	dir := os.Getenv(crashDirEnv)
 	if dir == "" {
 		t.Skip("helper for restart tests")
 	}
-	store := openStore(t, dir)
+	var store faden.Store = openStore(t, dir)
 	started := make(chan struct{})
 	b := &steeringFake{fake: &fake{run: func(ctx context.Context, _ faden.Turn, a *faden.Attempt) error {
 		a.Emit(ctx, faden.Event{Kind: faden.AssistantMessage, Text: "one"})
@@ -263,6 +275,17 @@ func TestCrashChildProcess(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}}, steer: deliver}
+	if os.Getenv("FADEN_KILL_IN_STEER") == "1" {
+		store = crashSteerStore{store.(*jsonl.Store)}
+		b.steer = func(ctx context.Context, _ faden.Turn, _ string, save func() error) error {
+			if err := save(); err != nil {
+				return err
+			}
+			os.Stdout.WriteString("ready\n")
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
 	var options faden.Options
 	if os.Getenv("FADEN_KILL_IN_PREPARE") == "1" {
 		options.Prepare = func(ctx context.Context, _ faden.Turn) (faden.Setup, error) {
@@ -329,6 +352,36 @@ func TestKilledDuringPrepareSendsOriginalRequest(t *testing.T) {
 		t.Fatalf("turn = %+v, prompt = %q", got, prompt)
 	}
 	if msgs := userMessages(t, store, "s1"); len(msgs) != 1 || msgs[0].Text != "work" {
+		t.Fatalf("messages = %+v", msgs)
+	}
+}
+
+func TestKilledDuringSteerRetryDoesNotRepeatInput(t *testing.T) {
+	dir := killTurn(t, "FADEN_KILL_IN_STEER=1")
+	store := openStore(t, dir)
+	var prompt string
+	b := &fake{run: func(ctx context.Context, turn faden.Turn, a *faden.Attempt) error {
+		if turn.RequestID != "r1" {
+			t.Errorf("retry ran separately as %s", turn.RequestID)
+			return nil
+		}
+		var err error
+		prompt, err = handover.Prompt(ctx, turn, a)
+		return err
+	}}
+	r, err := faden.Open(store, map[string]faden.Backend{"fake": b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if got := wait(t, r, "r1"); got.Status != faden.Done || strings.Count(prompt, "use blue") != 1 {
+		t.Fatalf("turn = %+v, prompt = %q", got, prompt)
+	}
+	got, err := r.Submit(t.Context(), steered("s1", "blue", "use blue"))
+	if err != nil || got.Status != faden.Joined || got.Joined != "r1" {
+		t.Fatalf("retry = %+v, %v", got, err)
+	}
+	if msgs := userMessages(t, store, "s1"); len(msgs) != 2 {
 		t.Fatalf("messages = %+v", msgs)
 	}
 }
