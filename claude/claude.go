@@ -472,27 +472,36 @@ func (s *output) failure(result string) error {
 // emitFragment handles partial messages without passing them to storage.
 func emitFragment(line []byte, a *faden.Attempt) error {
 	var m struct {
-		Type  string `json:"type"`
-		Event struct {
-			Type  string `json:"type"`
-			Delta struct {
-				Type     string `json:"type"`
-				Text     string `json:"text"`
-				Thinking string `json:"thinking"`
-			} `json:"delta"`
-		} `json:"event"`
+		Type string `json:"type"`
+		// Raw until the type is known: only stream_event lines carry an event
+		// object, and other lines may carry a string under that name.
+		Raw json.RawMessage `json:"event"`
 	}
 	if err := json.Unmarshal(line, &m); err != nil {
 		return err
 	}
-	if m.Type != "stream_event" || m.Event.Type != "content_block_delta" {
+	if m.Type != "stream_event" {
 		return nil
 	}
-	switch m.Event.Delta.Type {
+	var event struct {
+		Type  string `json:"type"`
+		Delta struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Thinking string `json:"thinking"`
+		} `json:"delta"`
+	}
+	if err := json.Unmarshal(m.Raw, &event); err != nil {
+		return err
+	}
+	if event.Type != "content_block_delta" {
+		return nil
+	}
+	switch event.Delta.Type {
 	case "text_delta":
-		a.EmitFragment(faden.Fragment{Kind: faden.FragmentText, Text: m.Event.Delta.Text})
+		a.EmitFragment(faden.Fragment{Kind: faden.FragmentText, Text: event.Delta.Text})
 	case "thinking_delta":
-		a.EmitFragment(faden.Fragment{Kind: faden.FragmentThinking, Text: m.Event.Delta.Thinking})
+		a.EmitFragment(faden.Fragment{Kind: faden.FragmentThinking, Text: event.Delta.Thinking})
 	}
 	return nil
 }

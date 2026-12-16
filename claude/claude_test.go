@@ -560,3 +560,21 @@ func TestCursorIsSavedOnlyWhenTheAssistantIDChanges(t *testing.T) {
 		t.Fatalf("SetCursor calls = %d, want 3 (launch plus two assistant messages)", store.saves)
 	}
 }
+
+// Only stream_event lines carry an event object. Any other line may name a
+// string "event", and the turn must go on past it: a host saw every turn fail
+// with "cannot unmarshal string into Go struct field .event".
+func TestLineWithStringEventIsSkipped(t *testing.T) {
+	output := `{"type":"system","subtype":"ui_invalidate","event":"ui.render"}` + "\n" + stream
+	s := openStore(t, t.TempDir())
+	b, _ := New(Config{Runtime: inspectRuntime{s, output, 0}})
+	turn := faden.Turn{Session: "s", RequestID: "r"}
+	// The runner marks a turn Done when Run returns nil.
+	if err := b.Run(t.Context(), turn, newAttempt(t, s, turn)); err != nil {
+		t.Fatal(err)
+	}
+	events, err := faden.CollectEvents(s.Events(t.Context(), "s", 0))
+	if err != nil || len(events) != 5 || events[3].Kind != faden.AssistantMessage || events[3].Text != "The file says hello." {
+		t.Fatalf("events=%+v err=%v", events, err)
+	}
+}
